@@ -15,7 +15,15 @@ export type SplitMode =
   | 'exact'
   | 'percentage'
   | 'shares'
-  | 'adjustment';
+  | 'adjustment'
+  | 'itemized';
+
+export interface ExpenseLineItem {
+  id: string;
+  name: string;
+  amount: number;
+  participantIds: string[];
+}
 
 export interface DraftExpense {
   id: string;
@@ -25,12 +33,14 @@ export interface DraftExpense {
   currencyCode: string;
   date: string;
   paidByParticipantId: string;
+  paidByShares?: Record<string, number>;
   splitMode: SplitMode;
   participantIds: string[];
   exactShares?: Record<string, number>;
   percentages?: Record<string, number>;
   shares?: Record<string, number>;
   adjustments?: Record<string, number>;
+  items?: ExpenseLineItem[];
   notes?: string;
   sourceQuote?: string;
   splitwiseExpenseId?: number;

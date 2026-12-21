@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { consolidateSummariesToCurrency } from '../shared/calculator.js';
+import type { DraftExpense } from '../shared/types.js';
 import {
   api,
+  exportGroupToCsv,
   formatMoney,
   formatWhatsAppSummary,
+  type FxRatesResponse,
   type GroupDetail,
   type GroupRecord,
 } from './api.js';
@@ -22,13 +26,19 @@ export function SplitCraftApp() {
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [detail, setDetail] = useState<GroupDetail | null>(null);
   const [search, setSearch] = useState('');
-  const [rightTab, setRightTab] = useState<'balances' | 'people' | 'whiteboard' | 'share'>('balances');
+  const [rightTab, setRightTab] = useState<'balances' | 'charts' | 'people' | 'whiteboard' | 'share'>('balances');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // FX consolidation
+  const [fxRates, setFxRates] = useState<FxRatesResponse | null>(null);
+  const [consolidateTo, setConsolidateTo] = useState<'none' | 'ARS' | 'USD' | 'EUR'>('none');
+  const [usdArsRate, setUsdArsRate] = useState(1180);
+
   // Modals
   const [showAddExpense, setShowAddExpense] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<DraftExpense | null>(null);
   const [settlePreset, setSettlePreset] = useState<{
     fromId?: string;
     toId?: string;
@@ -84,7 +94,51 @@ export function SplitCraftApp() {
 
   useEffect(() => {
     void loadGroups();
+    api
+      .getRates()
+      .then((r) => {
+        setFxRates(r);
+        setUsdArsRate(r.usdToArs.mep);
+      })
+      .catch(() => {});
   }, [shareToken]);
+
+  const displayedSummaries = useMemo(() => {
+    if (!detail) return [];
+    if (consolidateTo === 'none') return detail.summaries;
+    const eurUsd = fxRates?.eurToUsd ?? 1.08;
+    const ratesToTarget: Record<string, number> =
+      consolidateTo === 'ARS'
+        ? { ARS: 1, USD: usdArsRate, EUR: usdArsRate * eurUsd }
+        : consolidateTo === 'USD'
+          ? { USD: 1, ARS: 1 / usdArsRate, EUR: eurUsd }
+          : { EUR: 1, USD: 1 / eurUsd, ARS: 1 / (usdArsRate * eurUsd) };
+    return [consolidateSummariesToCurrency(detail.summaries, consolidateTo, ratesToTarget)];
+  }, [detail, consolidateTo, usdArsRate, fxRates]);
+
+  const categoryChart = useMemo(() => {
+    if (!detail) return [];
+    const totals = new Map<string, number>();
+    for (const e of detail.expenses) {
+      const cat = e.category || 'General';
+      totals.set(cat, (totals.get(cat) ?? 0) + e.amount);
+    }
+    const list = Array.from(totals.entries()).sort((a, b) => b[1] - a[1]);
+    const max = list[0]?.[1] || 1;
+    return list.map(([label, value]) => ({ label, value, pct: Math.round((value / max) * 100) }));
+  }, [detail]);
+
+  const monthChart = useMemo(() => {
+    if (!detail) return [];
+    const totals = new Map<string, number>();
+    for (const e of detail.expenses) {
+      const m = e.date.slice(0, 7);
+      totals.set(m, (totals.get(m) ?? 0) + e.amount);
+    }
+    const list = Array.from(totals.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+    const max = Math.max(...list.map((x) => x[1]), 1);
+    return list.map(([label, value]) => ({ label, value, pct: Math.round((value / max) * 100) }));
+  }, [detail]);
 
   const filteredGroups = useMemo(
     () => groups.filter((g) => g.name.toLowerCase().includes(search.toLowerCase())),
@@ -309,16 +363,24 @@ export function SplitCraftApp() {
                               {exp.sourceQuote && <div className="muted">WhatsApp: {exp.sourceQuote}</div>}
                               <div className="row" style={{ marginTop: 8, justifyContent: 'space-between' }}>
                                 <span className="muted">Modo: {exp.splitMode}</span>
-                                <button
-                                  className="btn sm danger"
-                                  onClick={async () => {
-                                    await api.deleteExpense(exp.id);
-                                    await loadDetail(detail.group.id);
-                                    showToast('Gasto eliminado');
-                                  }}
-                                >
-                                  Eliminar gasto
-                                </button>
+                                <div className="row">
+                                  <button
+                                    className="btn sm"
+                                    onClick={() => setEditingExpense(exp)}
+                                  >
+                                    Editar
+                                  </button>
+                                  <button
+                                    className="btn sm danger"
+                                    onClick={async () => {
+                                      await api.deleteExpense(exp.id);
+                                      await loadDetail(detail.group.id);
+                                      showToast('Gasto eliminado');
+                                    }}
+                                  >
+                                    Eliminar
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           )}
@@ -343,6 +405,12 @@ export function SplitCraftApp() {
                 Saldos
               </button>
               <button
+                className={`tab ${rightTab === 'charts' ? 'active' : ''}`}
+                onClick={() => setRightTab('charts')}
+              >
+                Gráficos
+              </button>
+              <button
                 className={`tab ${rightTab === 'people' ? 'active' : ''}`}
                 onClick={() => setRightTab('people')}
               >
@@ -363,53 +431,131 @@ export function SplitCraftApp() {
             </div>
 
             <div className="panel-body col">
-              {rightTab === 'balances' &&
-                detail.summaries.map((sum) => (
-                  <div key={sum.currencyCode} className="col">
-                    <div className="row" style={{ justifyContent: 'space-between' }}>
-                      <strong>Total ({sum.currencyCode})</strong>
-                      <span className="pill">{formatMoney(sum.totalSpent, sum.currencyCode)}</span>
-                    </div>
+              {rightTab === 'balances' && (
+                <>
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <span className="muted">Moneda:</span>
+                    <select
+                      value={consolidateTo}
+                      onChange={(e) => setConsolidateTo(e.target.value as 'none' | 'ARS' | 'USD' | 'EUR')}
+                    >
+                      <option value="none">Por moneda (separado)</option>
+                      <option value="ARS">Consolidar en ARS</option>
+                      <option value="USD">Consolidar en USD</option>
+                      <option value="EUR">Consolidar en EUR</option>
+                    </select>
+                  </div>
 
-                    <strong style={{ fontSize: 13 }}>Quién le debe a quién</strong>
-                    {sum.settlements.length === 0 ? (
-                      <div className="muted">Todas las cuentas están saldadas.</div>
-                    ) : (
-                      sum.settlements.map((s, idx) => (
-                        <div key={idx} className="transfer-card">
-                          <div>
-                            <strong>{s.fromName}</strong> → <strong>{s.toName}</strong>
-                            <div className="pos">{formatMoney(s.amount, sum.currencyCode)}</div>
-                          </div>
-                          <button
-                            className="btn sm primary"
-                            onClick={() =>
-                              setSettlePreset({
-                                fromId: s.fromId,
-                                toId: s.toId,
-                                amount: s.amount,
-                                currency: sum.currencyCode,
-                              })
-                            }
-                          >
-                            Saldar
+                  {consolidateTo !== 'none' && (
+                    <div className="expense-detail col" style={{ gap: 6 }}>
+                      <div className="row" style={{ justifyContent: 'space-between' }}>
+                        <span className="muted">1 USD = ARS</span>
+                        <input
+                          type="number"
+                          style={{ width: 95, textAlign: 'right' }}
+                          value={usdArsRate}
+                          onChange={(e) => setUsdArsRate(Number(e.target.value) || 1)}
+                        />
+                      </div>
+                      {fxRates && (
+                        <div className="row">
+                          <button className="btn sm" onClick={() => setUsdArsRate(fxRates.usdToArs.mep)}>
+                            MEP ({fxRates.usdToArs.mep})
+                          </button>
+                          <button className="btn sm" onClick={() => setUsdArsRate(fxRates.usdToArs.blue)}>
+                            Blue ({fxRates.usdToArs.blue})
+                          </button>
+                          <button className="btn sm" onClick={() => setUsdArsRate(fxRates.usdToArs.oficial)}>
+                            Oficial ({fxRates.usdToArs.oficial})
                           </button>
                         </div>
-                      ))
-                    )}
+                      )}
+                    </div>
+                  )}
 
-                    <strong style={{ fontSize: 13, marginTop: 6 }}>Saldos por persona</strong>
-                    {sum.balances.map((b) => (
-                      <div key={b.participantId} className="row" style={{ justifyContent: 'space-between' }}>
-                        <span>{b.name}</span>
-                        <span className={b.net > 0 ? 'pos' : b.net < 0 ? 'neg' : 'muted'}>
-                          {b.net > 0 ? '+' : ''}
-                          {formatMoney(b.net, sum.currencyCode)}
-                        </span>
+                  {displayedSummaries.map((sum) => (
+                    <div key={sum.currencyCode} className="col">
+                      <div className="row" style={{ justifyContent: 'space-between' }}>
+                        <strong>Total ({sum.currencyCode})</strong>
+                        <span className="pill">{formatMoney(sum.totalSpent, sum.currencyCode)}</span>
                       </div>
-                    ))}
+
+                      <strong style={{ fontSize: 13 }}>Quién le debe a quién</strong>
+                      {sum.settlements.length === 0 ? (
+                        <div className="muted">Todas las cuentas están saldadas.</div>
+                      ) : (
+                        sum.settlements.map((s, idx) => (
+                          <div key={idx} className="transfer-card">
+                            <div>
+                              <strong>{s.fromName}</strong> → <strong>{s.toName}</strong>
+                              <div className="pos">{formatMoney(s.amount, sum.currencyCode)}</div>
+                            </div>
+                            <button
+                              className="btn sm primary"
+                              onClick={() =>
+                                setSettlePreset({
+                                  fromId: s.fromId,
+                                  toId: s.toId,
+                                  amount: s.amount,
+                                  currency: sum.currencyCode,
+                                })
+                              }
+                            >
+                              Saldar
+                            </button>
+                          </div>
+                        ))
+                      )}
+
+                      <strong style={{ fontSize: 13, marginTop: 6 }}>Saldos por persona</strong>
+                      {sum.balances.map((b) => (
+                        <div key={b.participantId} className="row" style={{ justifyContent: 'space-between' }}>
+                          <span>{b.name}</span>
+                          <span className={b.net > 0 ? 'pos' : b.net < 0 ? 'neg' : 'muted'}>
+                            {b.net > 0 ? '+' : ''}
+                            {formatMoney(b.net, sum.currencyCode)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {rightTab === 'charts' && (
+                <div className="col">
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <strong>Por categoría</strong>
+                    <button className="btn sm primary" onClick={() => exportGroupToCsv(detail)}>
+                      Exportar CSV (Excel)
+                    </button>
                   </div>
-                ))}
+                  {categoryChart.map((c) => (
+                    <div key={c.label} className="col" style={{ gap: 3 }}>
+                      <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                        <span>{c.label}</span>
+                        <strong>{formatMoney(c.value, detail.group.defaultCurrency)}</strong>
+                      </div>
+                      <div style={{ height: 8, background: 'var(--surface-alt)', borderRadius: 99, overflow: 'hidden' }}>
+                        <div style={{ width: `${c.pct}%`, height: '100%', background: 'var(--accent)' }} />
+                      </div>
+                    </div>
+                  ))}
+
+                  <strong style={{ marginTop: 8 }}>Por mes</strong>
+                  {monthChart.map((m) => (
+                    <div key={m.label} className="col" style={{ gap: 3 }}>
+                      <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                        <span>{m.label}</span>
+                        <strong>{formatMoney(m.value, detail.group.defaultCurrency)}</strong>
+                      </div>
+                      <div style={{ height: 8, background: 'var(--surface-alt)', borderRadius: 99, overflow: 'hidden' }}>
+                        <div style={{ width: `${m.pct}%`, height: '100%', background: 'var(--orange)' }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {rightTab === 'people' && (
                 <div className="col">
@@ -481,10 +627,14 @@ export function SplitCraftApp() {
         )}
       </div>
 
-      {showAddExpense && detail && (
+      {(showAddExpense || editingExpense) && detail && (
         <AddExpenseModal
           detail={detail}
-          onClose={() => setShowAddExpense(false)}
+          initialExpense={editingExpense ?? undefined}
+          onClose={() => {
+            setShowAddExpense(false);
+            setEditingExpense(null);
+          }}
           onSaved={() => loadDetail(detail.group.id)}
         />
       )}

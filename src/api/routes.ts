@@ -28,14 +28,25 @@ const createExpenseSchema = z.object({
   amount: z.number().nonnegative(),
   currencyCode: z.string().length(3).optional(),
   splitMode: z
-    .enum(['equal_all', 'equal_selected', 'exact', 'percentage', 'shares', 'adjustment'])
+    .enum(['equal_all', 'equal_selected', 'exact', 'percentage', 'shares', 'adjustment', 'itemized'])
     .default('equal_all'),
   paidByParticipantId: z.string().min(1),
+  paidByShares: z.record(z.number()).optional(),
   participantIds: z.array(z.string()).optional(),
   exactShares: z.record(z.number()).optional(),
   percentages: z.record(z.number()).optional(),
   shares: z.record(z.number()).optional(),
   adjustments: z.record(z.number()).optional(),
+  items: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string().min(1),
+        amount: z.number().nonnegative(),
+        participantIds: z.array(z.string()),
+      }),
+    )
+    .optional(),
   date: z.string().optional(),
   notes: z.string().max(1000).optional(),
   sourceQuote: z.string().max(1000).optional(),
@@ -210,6 +221,24 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
     }
   });
 
+  router.patch('/expenses/:id', async (req, res, next) => {
+    try {
+      const parsed = createExpenseSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Datos inválidos', details: parsed.error.flatten() });
+        return;
+      }
+      const expense = await repo.updateExpense(req.params.id, parsed.data);
+      if (!expense) {
+        res.status(404).json({ error: 'Gasto no encontrado' });
+        return;
+      }
+      res.json({ expense });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.delete('/expenses/:id', async (req, res, next) => {
     try {
       const deleted = await repo.deleteExpense(req.params.id);
@@ -291,6 +320,122 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error al parsear chat' });
+    }
+  });
+
+  // FX Rates (DolarApi ARS/USD + EUR/USD with 15-min cache and safe fallback)
+  let ratesCache: { fetchedAt: number; data: Record<string, unknown> } | null = null;
+  router.get('/rates', async (_req, res) => {
+    const now = Date.now();
+    if (ratesCache && now - ratesCache.fetchedAt < 15 * 60 * 1000) {
+      res.json(ratesCache.data);
+      return;
+    }
+
+    const fallback = {
+      source: 'fallback',
+      updatedAt: new Date().toISOString(),
+      usdToArs: { oficial: 1050, blue: 1200, mep: 1180 },
+      eurToUsd: 1.08,
+    };
+
+    try {
+      const [dolarRes, eurRes] = await Promise.all([
+        fetch('https://dolarapi.com/v1/dolares', { signal: AbortSignal.timeout(4000) }),
+        fetch('https://open.er-api.com/v6/latest/USD', { signal: AbortSignal.timeout(4000) }),
+      ]);
+      const dolares = dolarRes.ok ? ((await dolarRes.json()) as Array<{ casa: string; venta: number }>) : [];
+      const eurData = eurRes.ok ? ((await eurRes.json()) as { rates?: { EUR?: number } }) : {};
+      const byCasa = (casa: string, def: number) =>
+        dolares.find((d) => d.casa === casa)?.venta ?? def;
+      const usdPerEur = eurData.rates?.EUR ? Number((1 / eurData.rates.EUR).toFixed(4)) : 1.08;
+
+      const data = {
+        source: 'live',
+        updatedAt: new Date().toISOString(),
+        usdToArs: {
+          oficial: byCasa('oficial', 1050),
+          blue: byCasa('blue', 1200),
+          mep: byCasa('bolsa', 1180),
+        },
+        eurToUsd: usdPerEur,
+      };
+      ratesCache = { fetchedAt: now, data };
+      res.json(data);
+    } catch {
+      res.json(fallback);
+    }
+  });
+
+  // Receipt OCR via Gemini Vision (gemini-2.5-flash)
+  router.post('/receipts/scan', async (req, res) => {
+    const schema = z.object({
+      imageBase64: z.string().min(10),
+      mimeType: z.string().default('image/jpeg'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Imagen inválida', details: parsed.error.flatten() });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(503).json({
+        error:
+          'Escaneo IA no configurado: agregá la variable de entorno GEMINI_API_KEY en Render (o .env local) para activar Gemini Vision.',
+      });
+      return;
+    }
+
+    try {
+      const prompt =
+        'Analizá este ticket o factura y devolvé SOLO JSON válido con esta forma exacta: ' +
+        '{"description": "nombre del comercio o resumen corto", "date": "YYYY-MM-DD", "currencyCode": "ARS|USD|EUR", "total": 1234.50, "items": [{"name": "producto", "amount": 123.45}]}. ' +
+        'Si no hay fecha visible usá la fecha de hoy. Todos los montos deben ser números positivos.';
+
+      const geminiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: prompt },
+                  {
+                    inline_data: {
+                      mime_type: parsed.data.mimeType,
+                      data: parsed.data.imageBase64,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+            },
+          }),
+        },
+      );
+
+      if (!geminiRes.ok) {
+        const errText = await geminiRes.text();
+        res.status(502).json({ error: `Gemini Vision devolvió HTTP ${geminiRes.status}: ${errText.slice(0, 200)}` });
+        return;
+      }
+
+      const payload = (await geminiRes.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawJson = payload.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const extracted = JSON.parse(rawJson);
+      res.json(extracted);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Error al procesar el ticket con Gemini Vision',
+      });
     }
   });
 

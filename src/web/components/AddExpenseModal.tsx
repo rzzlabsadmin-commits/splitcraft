@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { computeExpenseSharesCents } from '../../shared/calculator.js';
-import type { SplitMode } from '../../shared/types.js';
+import type { DraftExpense, ExpenseLineItem, SplitMode } from '../../shared/types.js';
 import { api, formatMoney, type GroupDetail } from '../api.js';
 
 const CATEGORIES = [
@@ -16,46 +16,81 @@ const CATEGORIES = [
 
 interface Props {
   detail: GroupDetail;
+  initialExpense?: DraftExpense;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
 
-export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
+export function AddExpenseModal({ detail, initialExpense, onClose, onSaved }: Props) {
   const activeParticipants = detail.participants.filter((p) => p.active);
-  const [description, setDescription] = useState('');
-  const [category, setCategory] = useState('Comidas y bebidas');
-  const [amount, setAmount] = useState('');
-  const [currencyCode, setCurrencyCode] = useState(detail.group.defaultCurrency || 'ARS');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
-  const [paidBy, setPaidBy] = useState(activeParticipants[0]?.id ?? detail.participants[0]?.id ?? '');
-  const [splitMode, setSplitMode] = useState<SplitMode>('equal_all');
-  const [selectedIds, setSelectedIds] = useState<string[]>(activeParticipants.map((p) => p.id));
-  const [shares, setShares] = useState<Record<string, number>>(
-    Object.fromEntries(detail.participants.map((p) => [p.id, p.active ? p.defaultWeight : 0])),
+  const activeIds = activeParticipants.map((p) => p.id);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const [description, setDescription] = useState(initialExpense?.description ?? '');
+  const [category, setCategory] = useState(initialExpense?.category ?? 'Comidas y bebidas');
+  const [amount, setAmount] = useState(initialExpense ? String(initialExpense.amount) : '');
+  const [currencyCode, setCurrencyCode] = useState(
+    initialExpense?.currencyCode ?? detail.group.defaultCurrency ?? 'ARS',
   );
-  const [exactShares, setExactShares] = useState<Record<string, number>>({});
-  const [percentages, setPercentages] = useState<Record<string, number>>({});
-  const [adjustments, setAdjustments] = useState<Record<string, number>>({});
-  const [notes, setNotes] = useState('');
+  const [date, setDate] = useState(initialExpense?.date ?? new Date().toISOString().slice(0, 10));
+  const [multiPayer, setMultiPayer] = useState(
+    Boolean(initialExpense?.paidByShares && Object.keys(initialExpense.paidByShares).length > 0),
+  );
+  const [paidBy, setPaidBy] = useState(
+    initialExpense?.paidByParticipantId ?? activeParticipants[0]?.id ?? detail.participants[0]?.id ?? '',
+  );
+  const [paidByShares, setPaidByShares] = useState<Record<string, number>>(
+    initialExpense?.paidByShares ?? {},
+  );
+  const [splitMode, setSplitMode] = useState<SplitMode>(initialExpense?.splitMode ?? 'equal_all');
+  const [selectedIds, setSelectedIds] = useState<string[]>(
+    initialExpense?.participantIds?.length ? initialExpense.participantIds : activeIds,
+  );
+  const [shares, setShares] = useState<Record<string, number>>(
+    initialExpense?.shares ??
+      Object.fromEntries(detail.participants.map((p) => [p.id, p.active ? p.defaultWeight : 0])),
+  );
+  const [exactShares, setExactShares] = useState<Record<string, number>>(
+    initialExpense?.exactShares ?? {},
+  );
+  const [percentages, setPercentages] = useState<Record<string, number>>(
+    initialExpense?.percentages ?? {},
+  );
+  const [adjustments, setAdjustments] = useState<Record<string, number>>(
+    initialExpense?.adjustments ?? {},
+  );
+  const [items, setItems] = useState<ExpenseLineItem[]>(
+    initialExpense?.items?.length
+      ? initialExpense.items
+      : [{ id: `item-${Date.now()}`, name: '', amount: 0, participantIds: activeIds }],
+  );
+  const [notes, setNotes] = useState(initialExpense?.notes ?? '');
   const [saving, setSaving] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const effectiveAmount =
+    splitMode === 'itemized'
+      ? items.reduce((acc, it) => acc + (Number(it.amount) || 0), 0)
+      : Number(amount) || 0;
+
   const preview = useMemo(() => {
-    const numAmount = Number(amount) || 0;
     return computeExpenseSharesCents(
       {
-        id: 'preview',
+        id: initialExpense?.id ?? 'preview',
         description: description || 'Gasto',
-        amount: numAmount,
+        amount: effectiveAmount,
         currencyCode,
         date,
         paidByParticipantId: paidBy,
+        paidByShares: multiPayer ? paidByShares : undefined,
         splitMode,
         participantIds: selectedIds,
         shares,
         exactShares,
         percentages,
         adjustments,
+        items: splitMode === 'itemized' ? items : undefined,
       },
       {
         id: detail.group.id,
@@ -67,7 +102,56 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
         updatedAt: detail.group.updatedAt,
       },
     );
-  }, [amount, currencyCode, date, description, detail, paidBy, splitMode, selectedIds, shares, exactShares, percentages, adjustments]);
+  }, [
+    effectiveAmount,
+    currencyCode,
+    date,
+    description,
+    detail,
+    initialExpense,
+    paidBy,
+    multiPayer,
+    paidByShares,
+    splitMode,
+    selectedIds,
+    shares,
+    exactShares,
+    percentages,
+    adjustments,
+    items,
+  ]);
+
+  const handleScanReceipt = async (file: File) => {
+    setScanning(true);
+    setError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      const res = await api.scanReceipt(btoa(binary), file.type || 'image/jpeg');
+      if (res.description) setDescription(res.description);
+      if (res.date) setDate(res.date.slice(0, 10));
+      if (res.currencyCode) setCurrencyCode(res.currencyCode.toUpperCase());
+      if (res.items && res.items.length > 0) {
+        setSplitMode('itemized');
+        setItems(
+          res.items.map((it, idx) => ({
+            id: `scan-${Date.now()}-${idx}`,
+            name: it.name,
+            amount: Number(it.amount) || 0,
+            participantIds: activeIds,
+          })),
+        );
+      } else if (res.total) {
+        setAmount(String(res.total));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,21 +162,28 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
     setSaving(true);
     setError(null);
     try {
-      await api.createExpense(detail.group.id, {
+      const payload = {
         description: description.trim(),
         category,
-        amount: Number(amount) || 0,
+        amount: effectiveAmount,
         currencyCode,
         splitMode,
         paidByParticipantId: paidBy,
+        paidByShares: multiPayer ? paidByShares : undefined,
         participantIds: selectedIds,
         shares: splitMode === 'shares' ? shares : undefined,
         exactShares: splitMode === 'exact' ? exactShares : undefined,
         percentages: splitMode === 'percentage' ? percentages : undefined,
         adjustments: splitMode === 'adjustment' ? adjustments : undefined,
+        items: splitMode === 'itemized' ? items.filter((it) => it.name.trim()) : undefined,
         date,
         notes: notes.trim() || undefined,
-      });
+      };
+      if (initialExpense) {
+        await api.updateExpense(initialExpense.id, payload);
+      } else {
+        await api.createExpense(detail.group.id, payload);
+      }
       await onSaved();
       onClose();
     } catch (err) {
@@ -106,8 +197,29 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="panel-header">
-          <strong>Agregar un gasto</strong>
-          <button className="btn sm" onClick={onClose}>×</button>
+          <strong>{initialExpense ? 'Editar gasto' : 'Agregar un gasto'}</strong>
+          <div className="row">
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleScanReceipt(f);
+              }}
+            />
+            <button
+              type="button"
+              className="btn sm"
+              disabled={scanning}
+              onClick={() => fileRef.current?.click()}
+            >
+              {scanning ? 'Escaneando...' : '📷 Escanear ticket (IA)'}
+            </button>
+            <button className="btn sm" onClick={onClose}>×</button>
+          </div>
         </div>
 
         <form className="panel-body col" onSubmit={handleSubmit}>
@@ -139,7 +251,8 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
               step="0.01"
               min="0"
               placeholder="0.00"
-              value={amount}
+              value={splitMode === 'itemized' ? effectiveAmount.toFixed(2) : amount}
+              readOnly={splitMode === 'itemized'}
               onChange={(e) => setAmount(e.target.value)}
               style={{ flex: 1 }}
             />
@@ -148,12 +261,23 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
 
           <div className="row">
             <span className="muted">Pagado por</span>
-            <select value={paidBy} onChange={(e) => setPaidBy(e.target.value)}>
-              {detail.participants.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
-            <span className="muted">y dividido</span>
+            {!multiPayer ? (
+              <select value={paidBy} onChange={(e) => setPaidBy(e.target.value)}>
+                {detail.participants.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            ) : (
+              <span className="pill">Varias personas</span>
+            )}
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setMultiPayer((v) => !v)}
+            >
+              {multiPayer ? '1 pagador' : 'Varios pagadores'}
+            </button>
+            <span className="muted">Dividir:</span>
             <select value={splitMode} onChange={(e) => setSplitMode(e.target.value as SplitMode)}>
               <option value="equal_all">= Todos los activos</option>
               <option value="equal_selected">= Selección</option>
@@ -161,8 +285,109 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
               <option value="exact">1.23 Montos exactos</option>
               <option value="percentage">% Porcentajes</option>
               <option value="adjustment">+/- Ajustes</option>
+              <option value="itemized">🧾 Desglosado por ítem</option>
             </select>
           </div>
+
+          {multiPayer && (
+            <div className="expense-detail col" style={{ gap: 6 }}>
+              <strong style={{ fontSize: 12 }}>¿Cuánto pagó cada persona?</strong>
+              {detail.participants.map((p) => (
+                <div key={p.id} className="row" style={{ justifyContent: 'space-between' }}>
+                  <span>{p.name}</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    style={{ width: 110, textAlign: 'right' }}
+                    placeholder="0.00"
+                    value={paidByShares[p.id] ?? ''}
+                    onChange={(e) =>
+                      setPaidByShares((prev) => ({ ...prev, [p.id]: Number(e.target.value) || 0 }))
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {splitMode === 'itemized' && (
+            <div className="col" style={{ gap: 8 }}>
+              {items.map((it, idx) => (
+                <div key={it.id} className="expense-detail col" style={{ gap: 6 }}>
+                  <div className="row">
+                    <input
+                      style={{ flex: 2 }}
+                      placeholder={`Ítem ${idx + 1} (ej. Carne, Bebidas)`}
+                      value={it.name}
+                      onChange={(e) =>
+                        setItems((prev) =>
+                          prev.map((x) => (x.id === it.id ? { ...x, name: e.target.value } : x)),
+                        )
+                      }
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      style={{ width: 100, textAlign: 'right' }}
+                      placeholder="0.00"
+                      value={it.amount || ''}
+                      onChange={(e) =>
+                        setItems((prev) =>
+                          prev.map((x) =>
+                            x.id === it.id ? { ...x, amount: Number(e.target.value) || 0 } : x,
+                          ),
+                        )
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => setItems((prev) => prev.filter((x) => x.id !== it.id))}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="row">
+                    {detail.participants.map((p) => (
+                      <label key={p.id} className="pill" style={{ cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={it.participantIds.includes(p.id)}
+                          onChange={(e) =>
+                            setItems((prev) =>
+                              prev.map((x) =>
+                                x.id === it.id
+                                  ? {
+                                      ...x,
+                                      participantIds: e.target.checked
+                                        ? [...x.participantIds, p.id]
+                                        : x.participantIds.filter((id) => id !== p.id),
+                                    }
+                                  : x,
+                              ),
+                            )
+                          }
+                        />{' '}
+                        {p.name.split(' ')[0]}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() =>
+                  setItems((prev) => [
+                    ...prev,
+                    { id: `item-${Date.now()}`, name: '', amount: 0, participantIds: activeIds },
+                  ])
+                }
+              >
+                + Agregar ítem
+              </button>
+            </div>
+          )}
 
           {splitMode === 'equal_selected' && (
             <div className="col" style={{ gap: 6 }}>
@@ -259,7 +484,7 @@ export function AddExpenseModal({ detail, onClose, onSaved }: Props) {
           <div className="row" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn" onClick={onClose}>Cancelar</button>
             <button type="submit" className="btn orange" disabled={saving}>
-              {saving ? 'Guardando...' : 'Guardar gasto'}
+              {saving ? 'Guardando...' : initialExpense ? 'Guardar cambios' : 'Guardar gasto'}
             </button>
           </div>
         </form>

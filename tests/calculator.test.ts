@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculateDraftSummary } from '../src/shared/calculator.js';
+import { calculateDraftSummary, consolidateSummariesToCurrency } from '../src/shared/calculator.js';
 import type { ExpenseDraft } from '../src/shared/types.js';
 
 function makeDraft(overrides: Partial<ExpenseDraft> = {}): ExpenseDraft {
@@ -220,5 +220,67 @@ describe('calculateDraftSummary', () => {
     expect(sum.settlements).toEqual([
       { fromId: 'c', fromName: 'Cami', toId: 'a', toName: 'Ana', amount: 10000 },
     ]);
+  });
+
+  it('supports multiple payers (paidByShares) and itemized splits', () => {
+    const draft = makeDraft({
+      expenses: [
+        {
+          id: 'e1',
+          description: 'Supermercado',
+          amount: 15000,
+          currencyCode: 'ARS',
+          date: '2026-12-20',
+          paidByParticipantId: 'a',
+          paidByShares: { a: 10000, b: 5000 },
+          splitMode: 'itemized',
+          participantIds: ['a', 'b', 'c'],
+          items: [
+            { id: 'i1', name: 'Carne', amount: 10000, participantIds: ['a', 'b'] },
+            { id: 'i2', name: 'Verdura', amount: 5000, participantIds: ['b', 'c'] },
+          ],
+        },
+      ],
+    });
+
+    const [sum] = calculateDraftSummary(draft);
+    expect(sum.warnings).toHaveLength(0);
+    expect(sum.balances.find((x) => x.participantId === 'a')?.paid).toBe(10000);
+    expect(sum.balances.find((x) => x.participantId === 'a')?.owed).toBe(5000);
+    expect(sum.balances.find((x) => x.participantId === 'b')?.owed).toBe(7500);
+    expect(sum.balances.find((x) => x.participantId === 'c')?.owed).toBe(2500);
+  });
+
+  it('consolidates multi-currency summaries into a single base currency', () => {
+    const draft = makeDraft({
+      expenses: [
+        {
+          id: 'e1',
+          description: 'Cena ARS',
+          amount: 30000,
+          currencyCode: 'ARS',
+          date: '2026-12-20',
+          paidByParticipantId: 'a',
+          splitMode: 'equal_all',
+          participantIds: [],
+        },
+        {
+          id: 'e2',
+          description: 'Hotel USD',
+          amount: 30,
+          currencyCode: 'USD',
+          date: '2026-12-20',
+          paidByParticipantId: 'b',
+          splitMode: 'equal_all',
+          participantIds: [],
+        },
+      ],
+    });
+
+    const summaries = calculateDraftSummary(draft);
+    const consolidated = consolidateSummariesToCurrency(summaries, 'ARS', { ARS: 1, USD: 1000 });
+    expect(consolidated.currencyCode).toBe('ARS');
+    expect(consolidated.totalSpent).toBe(60000);
+    expect(consolidated.settlements).toHaveLength(2);
   });
 });

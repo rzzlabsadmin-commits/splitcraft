@@ -60,7 +60,22 @@ export function computeExpenseSharesCents(
     return { paidCents, owedCents };
   }
 
-  if (validParticipantIds.has(expense.paidByParticipantId)) {
+  let warning: string | undefined;
+
+  if (expense.paidByShares && Object.keys(expense.paidByShares).length > 0) {
+    let paidSum = 0;
+    for (const [pid, val] of Object.entries(expense.paidByShares)) {
+      if (!validParticipantIds.has(pid)) continue;
+      const c = toCents(val);
+      if (c > 0) {
+        paidCents[pid] = (paidCents[pid] ?? 0) + c;
+        paidSum += c;
+      }
+    }
+    if (paidSum !== totalCents) {
+      warning = `Gasto "${expense.description}": la suma pagada (${fromCents(paidSum).toFixed(2)}) no coincide con el total (${fromCents(totalCents).toFixed(2)}).`;
+    }
+  } else if (validParticipantIds.has(expense.paidByParticipantId)) {
     paidCents[expense.paidByParticipantId] = totalCents;
   } else {
     return {
@@ -70,7 +85,40 @@ export function computeExpenseSharesCents(
     };
   }
 
-  let warning: string | undefined;
+  if (expense.splitMode === 'itemized') {
+    const items = expense.items ?? [];
+    if (items.length === 0) {
+      return {
+        paidCents,
+        owedCents,
+        warning: warning ?? `Gasto "${expense.description}": no hay ítems cargados.`,
+      };
+    }
+    let itemsSum = 0;
+    for (const item of items) {
+      const itemCents = toCents(item.amount);
+      if (itemCents <= 0) continue;
+      itemsSum += itemCents;
+      const targets = Array.from(
+        new Set(
+          (item.participantIds.length > 0
+            ? item.participantIds
+            : draft.participants.filter((p) => p.active).map((p) => p.id)
+          ).filter((id) => validParticipantIds.has(id)),
+        ),
+      );
+      if (targets.length === 0) continue;
+      const base = Math.floor(itemCents / targets.length);
+      const rem = itemCents - base * targets.length;
+      targets.forEach((pid, idx) => {
+        owedCents[pid] = (owedCents[pid] ?? 0) + base + (idx < rem ? 1 : 0);
+      });
+    }
+    if (itemsSum !== totalCents && !warning) {
+      warning = `Gasto "${expense.description}": la suma de ítems (${fromCents(itemsSum).toFixed(2)}) no coincide con el total (${fromCents(totalCents).toFixed(2)}).`;
+    }
+    return { paidCents, owedCents, warning };
+  }
 
   if (expense.splitMode === 'exact') {
     const shares = expense.exactShares ?? {};
@@ -338,4 +386,60 @@ export function calculateDraftSummary(draft: ExpenseDraft): CurrencySummary[] {
   }
 
   return summaries;
+}
+
+/**
+ * Consolidates multiple CurrencySummary entries into a single target currency
+ * using ratesToTarget (e.g. { ARS: 1, USD: 1200, EUR: 1300 } when targetCurrency='ARS')
+ * and recalculates minimum simplified settlements.
+ */
+export function consolidateSummariesToCurrency(
+  summaries: CurrencySummary[],
+  targetCurrency: string,
+  ratesToTarget: Record<string, number>,
+): CurrencySummary {
+  const target = targetCurrency.toUpperCase();
+  const paidMap = new Map<string, number>();
+  const owedMap = new Map<string, number>();
+  const netMap = new Map<string, number>();
+  const nameById = new Map<string, string>();
+  const warnings: string[] = [];
+  let totalSpentCents = 0;
+
+  for (const s of summaries) {
+    const code = s.currencyCode.toUpperCase();
+    const rate = code === target ? 1 : ratesToTarget[code];
+    if (!rate || !Number.isFinite(rate) || rate <= 0) {
+      warnings.push(`Falta tipo de cambio para convertir ${code} a ${target}.`);
+      continue;
+    }
+    totalSpentCents += Math.round(s.totalSpent * rate * 100);
+    for (const w of s.warnings) warnings.push(w);
+    for (const b of s.balances) {
+      nameById.set(b.participantId, b.name);
+      paidMap.set(b.participantId, (paidMap.get(b.participantId) ?? 0) + Math.round(b.paid * rate * 100));
+      owedMap.set(b.participantId, (owedMap.get(b.participantId) ?? 0) + Math.round(b.owed * rate * 100));
+      netMap.set(b.participantId, (netMap.get(b.participantId) ?? 0) + Math.round(b.net * rate * 100));
+    }
+  }
+
+  const balances: PersonBalance[] = [];
+  for (const [pid, name] of nameById.entries()) {
+    balances.push({
+      participantId: pid,
+      name,
+      paid: fromCents(paidMap.get(pid) ?? 0),
+      owed: fromCents(owedMap.get(pid) ?? 0),
+      net: fromCents(netMap.get(pid) ?? 0),
+    });
+  }
+  balances.sort((a, b) => b.net - a.net || a.name.localeCompare(b.name));
+
+  return {
+    currencyCode: target,
+    totalSpent: fromCents(totalSpentCents),
+    balances,
+    settlements: simplifyDebtsCents(netMap, nameById),
+    warnings,
+  };
 }

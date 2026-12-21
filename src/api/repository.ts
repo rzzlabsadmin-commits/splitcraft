@@ -5,6 +5,7 @@ import type {
   DraftExpense,
   DraftPayment,
   ExpenseDraft,
+  ExpenseLineItem,
   Participant,
   SplitMode,
 } from '../shared/types.js';
@@ -20,6 +21,25 @@ export interface GroupRecord {
   shareToken: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ExpenseMutationInput {
+  description: string;
+  category?: string;
+  amount: number;
+  currencyCode?: string;
+  splitMode: SplitMode;
+  paidByParticipantId: string;
+  paidByShares?: Record<string, number>;
+  participantIds?: string[];
+  exactShares?: Record<string, number>;
+  percentages?: Record<string, number>;
+  shares?: Record<string, number>;
+  adjustments?: Record<string, number>;
+  items?: ExpenseLineItem[];
+  date?: string;
+  notes?: string;
+  sourceQuote?: string;
 }
 
 export interface GroupDetail {
@@ -61,25 +81,8 @@ export interface SplitCraftRepository {
     input: { name?: string; active?: boolean; defaultWeight?: number; notes?: string },
   ): Promise<(Participant & { defaultWeight: number }) | null>;
   deleteParticipant(id: string): Promise<boolean>;
-  createExpense(
-    groupId: string,
-    input: {
-      description: string;
-      category?: string;
-      amount: number;
-      currencyCode?: string;
-      splitMode: SplitMode;
-      paidByParticipantId: string;
-      participantIds?: string[];
-      exactShares?: Record<string, number>;
-      percentages?: Record<string, number>;
-      shares?: Record<string, number>;
-      adjustments?: Record<string, number>;
-      date?: string;
-      notes?: string;
-      sourceQuote?: string;
-    },
-  ): Promise<DraftExpense | null>;
+  createExpense(groupId: string, input: ExpenseMutationInput): Promise<DraftExpense | null>;
+  updateExpense(id: string, input: ExpenseMutationInput): Promise<DraftExpense | null>;
   deleteExpense(id: string): Promise<boolean>;
   createPayment(
     groupId: string,
@@ -129,12 +132,14 @@ function mapExpenseRow(row: Record<string, unknown>): DraftExpense {
     currencyCode: String(row.currency_code || 'ARS'),
     date: String(row.expense_date).slice(0, 10),
     paidByParticipantId: String(row.paid_by_id),
+    paidByShares: cfg.paidByShares as Record<string, number> | undefined,
     splitMode: String(row.split_mode) as SplitMode,
     participantIds: Array.isArray(cfg.participantIds) ? (cfg.participantIds as string[]) : [],
     exactShares: cfg.exactShares as Record<string, number> | undefined,
     percentages: cfg.percentages as Record<string, number> | undefined,
     shares: cfg.shares as Record<string, number> | undefined,
     adjustments: cfg.adjustments as Record<string, number> | undefined,
+    items: Array.isArray(cfg.items) ? (cfg.items as ExpenseLineItem[]) : undefined,
     notes: row.notes ? String(row.notes) : undefined,
     sourceQuote: row.source_quote ? String(row.source_quote) : undefined,
   };
@@ -305,35 +310,19 @@ export class PostgresRepository implements SplitCraftRepository {
     return (res.rowCount ?? 0) > 0;
   }
 
-  async createExpense(
-    groupId: string,
-    input: {
-      description: string;
-      category?: string;
-      amount: number;
-      currencyCode?: string;
-      splitMode: SplitMode;
-      paidByParticipantId: string;
-      participantIds?: string[];
-      exactShares?: Record<string, number>;
-      percentages?: Record<string, number>;
-      shares?: Record<string, number>;
-      adjustments?: Record<string, number>;
-      date?: string;
-      notes?: string;
-      sourceQuote?: string;
-    },
-  ): Promise<DraftExpense | null> {
+  async createExpense(groupId: string, input: ExpenseMutationInput): Promise<DraftExpense | null> {
     const detail = await this.getGroupDetailById(groupId);
     if (!detail) return null;
 
     const amountCents = Math.round(input.amount * 100);
     const splitConfig = {
+      paidByShares: input.paidByShares,
       participantIds: input.participantIds ?? [],
       exactShares: input.exactShares,
       percentages: input.percentages,
       shares: input.shares,
       adjustments: input.adjustments,
+      items: input.items,
     };
 
     const res = await getPool().query(
@@ -357,29 +346,84 @@ export class PostgresRepository implements SplitCraftRepository {
     );
 
     const created = mapExpenseRow(res.rows[0]);
+    await this.syncExpenseShares(created, detail);
+    return created;
+  }
 
-    // Persist computed shares for SQL reporting/auditing
+  async updateExpense(id: string, input: ExpenseMutationInput): Promise<DraftExpense | null> {
+    const existing = await getPool().query('SELECT group_id FROM expenses WHERE id = $1', [id]);
+    const groupId = existing.rows[0]?.group_id ? String(existing.rows[0].group_id) : null;
+    if (!groupId) return null;
+
+    const detail = await this.getGroupDetailById(groupId);
+    if (!detail) return null;
+
+    const amountCents = Math.round(input.amount * 100);
+    const splitConfig = {
+      paidByShares: input.paidByShares,
+      participantIds: input.participantIds ?? [],
+      exactShares: input.exactShares,
+      percentages: input.percentages,
+      shares: input.shares,
+      adjustments: input.adjustments,
+      items: input.items,
+    };
+
+    const res = await getPool().query(
+      `UPDATE expenses
+       SET description = $2,
+           category = $3,
+           amount_cents = $4,
+           currency_code = $5,
+           split_mode = $6,
+           paid_by_id = $7,
+           split_config = $8::jsonb,
+           expense_date = $9,
+           notes = $10,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        id,
+        input.description,
+        input.category ?? 'general',
+        amountCents,
+        (input.currencyCode ?? detail.group.defaultCurrency ?? 'ARS').toUpperCase(),
+        input.splitMode,
+        input.paidByParticipantId,
+        JSON.stringify(splitConfig),
+        input.date ?? new Date().toISOString().slice(0, 10),
+        input.notes ?? null,
+      ],
+    );
+
+    if (!res.rows[0]) return null;
+    const updated = mapExpenseRow(res.rows[0]);
+    await getPool().query('DELETE FROM expense_shares WHERE expense_id = $1', [id]);
+    await this.syncExpenseShares(updated, detail);
+    return updated;
+  }
+
+  private async syncExpenseShares(expense: DraftExpense, detail: GroupDetail): Promise<void> {
     const draftForCalc: ExpenseDraft = {
       id: detail.group.id,
       title: detail.group.name,
       defaultCurrency: detail.group.defaultCurrency,
       participants: detail.participants,
-      expenses: [created],
+      expenses: [expense],
       createdAt: detail.group.createdAt,
       updatedAt: detail.group.updatedAt,
     };
-    const { paidCents, owedCents } = computeExpenseSharesCents(created, draftForCalc);
+    const { paidCents, owedCents } = computeExpenseSharesCents(expense, draftForCalc);
     const involvedIds = Array.from(new Set([...Object.keys(paidCents), ...Object.keys(owedCents)]));
 
     for (const pid of involvedIds) {
       await getPool().query(
         `INSERT INTO expense_shares (expense_id, participant_id, paid_cents, owed_cents)
          VALUES ($1, $2, $3, $4)`,
-        [created.id, pid, paidCents[pid] ?? 0, owedCents[pid] ?? 0],
+        [expense.id, pid, paidCents[pid] ?? 0, owedCents[pid] ?? 0],
       );
     }
-
-    return created;
   }
 
   async deleteExpense(id: string): Promise<boolean> {

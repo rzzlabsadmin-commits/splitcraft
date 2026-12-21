@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS expenses (
   category       TEXT NOT NULL DEFAULT 'general',
   amount_cents   BIGINT NOT NULL CHECK (amount_cents >= 0),
   currency_code  VARCHAR(3) NOT NULL DEFAULT 'ARS',
-  split_mode     TEXT NOT NULL CHECK (split_mode IN ('equal_all','equal_selected','exact','percentage','shares','adjustment')),
+  split_mode     TEXT NOT NULL CHECK (split_mode IN ('equal_all','equal_selected','exact','percentage','shares','adjustment','itemized')),
   paid_by_id     UUID NOT NULL REFERENCES participants(id) ON DELETE RESTRICT,
   split_config   JSONB NOT NULL DEFAULT '{}'::jsonb,
   expense_date   DATE NOT NULL DEFAULT CURRENT_DATE,

@@ -45,6 +45,16 @@ describe('SplitCraft Express API', () => {
     updateParticipant: vi.fn().mockResolvedValue(null),
     deleteParticipant: vi.fn().mockResolvedValue(true),
     createExpense: vi.fn().mockResolvedValue(null),
+    updateExpense: vi.fn().mockResolvedValue({
+      id: 'e-1',
+      description: 'Asado editado',
+      amount: 250000,
+      currencyCode: 'ARS',
+      date: '2026-12-20',
+      paidByParticipantId: 'p1',
+      splitMode: 'equal_all',
+      participantIds: [],
+    }),
     deleteExpense: vi.fn().mockResolvedValue(true),
     createPayment: vi.fn().mockResolvedValue(null),
     deletePayment: vi.fn().mockResolvedValue(true),
@@ -118,5 +128,47 @@ describe('SplitCraft Express API', () => {
     const body = await res.json();
     expect(body.participants).toHaveLength(2);
     expect(body.expenseMessages).toHaveLength(2);
+  });
+
+  it('PATCH /api/expenses/:id updates an existing expense', async () => {
+    const res = await fetch(`${baseUrl}/api/expenses/e-1`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        description: 'Asado editado',
+        amount: 250000,
+        currencyCode: 'ARS',
+        splitMode: 'equal_all',
+        paidByParticipantId: 'p1',
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.expense.description).toBe('Asado editado');
+  });
+
+  it('GET /api/rates returns ARS/USD and EUR/USD rates', async () => {
+    const res = await fetch(`${baseUrl}/api/rates`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.usdToArs.mep).toBeGreaterThan(0);
+    expect(body.eurToUsd).toBeGreaterThan(0);
+  });
+
+  it('POST /api/receipts/scan returns 503 with clear message when GEMINI_API_KEY is unset', async () => {
+    const prev = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const res = await fetch(`${baseUrl}/api/receipts/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageBase64: 'YWJjZGVmZ2hpamts', mimeType: 'image/jpeg' }),
+      });
+      expect(res.status).toBe(503);
+      const body = await res.json();
+      expect(body.error).toContain('GEMINI_API_KEY');
+    } finally {
+      if (prev) process.env.GEMINI_API_KEY = prev;
+    }
   });
 });
