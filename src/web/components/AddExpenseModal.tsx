@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { computeExpenseSharesCents } from '../../shared/calculator.js';
+import { parseReceiptOcrText } from '../../shared/receipt-parser.js';
 import type { DraftExpense, ExpenseLineItem, SplitMode } from '../../shared/types.js';
 import { api, formatMoney, type GroupDetail } from '../api.js';
 
@@ -67,6 +68,7 @@ export function AddExpenseModal({ detail, initialExpense, onClose, onSaved }: Pr
   const [notes, setNotes] = useState(initialExpense?.notes ?? '');
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [scanStatus, setScanStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const effectiveAmount =
@@ -121,32 +123,63 @@ export function AddExpenseModal({ detail, initialExpense, onClose, onSaved }: Pr
     items,
   ]);
 
+  const applyScanResult = (
+    res: { description?: string; date?: string; currencyCode?: string; total?: number; items?: Array<{ name: string; amount: number }> },
+    engineLabel: string,
+  ) => {
+    if (res.description) setDescription(res.description);
+    if (res.date) setDate(res.date.slice(0, 10));
+    if (res.currencyCode) setCurrencyCode(res.currencyCode.toUpperCase());
+    if (res.items && res.items.length > 0) {
+      setSplitMode('itemized');
+      setItems(
+        res.items.map((it, idx) => ({
+          id: `scan-${Date.now()}-${idx}`,
+          name: it.name,
+          amount: Number(it.amount) || 0,
+          participantIds: activeIds,
+        })),
+      );
+      setScanStatus(`${engineLabel}: ${res.items.length} ítems detectados.`);
+    } else if (res.total) {
+      setAmount(String(res.total));
+      setScanStatus(`${engineLabel}: total detectado (${res.total}).`);
+    } else {
+      setScanStatus(`${engineLabel}: texto leído, revisá los montos manualmente.`);
+    }
+  };
+
   const handleScanReceipt = async (file: File) => {
     setScanning(true);
+    setScanStatus('Analizando ticket...');
     setError(null);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = '';
-      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-      const res = await api.scanReceipt(btoa(binary), file.type || 'image/jpeg');
-      if (res.description) setDescription(res.description);
-      if (res.date) setDate(res.date.slice(0, 10));
-      if (res.currencyCode) setCurrencyCode(res.currencyCode.toUpperCase());
-      if (res.items && res.items.length > 0) {
-        setSplitMode('itemized');
-        setItems(
-          res.items.map((it, idx) => ({
-            id: `scan-${Date.now()}-${idx}`,
-            name: it.name,
-            amount: Number(it.amount) || 0,
-            participantIds: activeIds,
-          })),
-        );
-      } else if (res.total) {
-        setAmount(String(res.total));
+      // 1. Try Gemini Vision if configured on server
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        const res = await api.scanReceipt(btoa(binary), file.type || 'image/jpeg');
+        applyScanResult(res, 'Gemini Vision');
+        return;
+      } catch {
+        // Automatic fallback to free local browser OCR (tesseract.js)
       }
+
+      setScanStatus('Iniciando OCR gratuito local (0%)...');
+      const { recognize } = await import('tesseract.js');
+      const ocrResult = await recognize(file, 'spa+eng', {
+        logger: (m) => {
+          if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+            setScanStatus(`OCR gratuito local: ${Math.round(m.progress * 100)}%`);
+          }
+        },
+      });
+      const parsed = parseReceiptOcrText(ocrResult.data.text || '');
+      applyScanResult(parsed, 'OCR gratuito local');
     } catch (err) {
+      setScanStatus(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setScanning(false);
@@ -224,6 +257,7 @@ export function AddExpenseModal({ detail, initialExpense, onClose, onSaved }: Pr
 
         <form className="panel-body col" onSubmit={handleSubmit}>
           {error && <div className="neg">{error}</div>}
+          {scanStatus && <div className="pos" style={{ fontSize: 12 }}>{scanStatus}</div>}
 
           <div className="row">
             <input
