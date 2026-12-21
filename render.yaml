@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: splitcraft
+    runtime: node
+    plan: free
+    region: virginia
+    buildCommand: npm install && npm run build:render
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false

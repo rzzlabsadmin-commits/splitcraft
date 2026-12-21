@@ -1,0 +1,49 @@
+{
+  "name": "splitwise-mcp-app",
+  "version": "1.0.0",
+  "description": "Splitwise MCP Server and interactive MCP App for Antigravity with WhatsApp expense import",
+  "type": "module",
+  "scripts": {
+    "build:ui": "vite build",
+    "build:web": "vite build --config vite.web.config.ts",
+    "build:api": "node scripts/build-api.mjs",
+    "build:render": "npm run build:web && npm run build:api",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm.cmd run build:ui && npm.cmd run build:server",
+    "start": "node dist/api.cjs",
+    "dev:api": "tsx src/api/server.ts",
+    "dev:web": "vite --config vite.web.config.ts",
+    "seed:viaje": "tsx scripts/seed-neon-viaje.ts",
+    "test": "vitest run",
+    "deploy-plugin": "node scripts/deploy-plugin.mjs",
+    "smoke-test": "node scripts/smoke-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "adm-zip": "^0.5.16",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.7",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.13.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vite-plugin-singlefile": "^2.2.0",
+    "vitest": "^3.0.5"
+  }
+}
