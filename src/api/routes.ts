@@ -1,7 +1,8 @@
 import AdmZip from 'adm-zip';
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { parseWhatsAppText } from '../server/whatsapp-parser.js';
+import { GroupEventHub } from './events.js';
 import type { SplitCraftRepository } from './repository.js';
 
 const createGroupSchema = z.object({
@@ -61,7 +62,15 @@ const createPaymentSchema = z.object({
   notes: z.string().max(500).optional(),
 });
 
-export function createApiRouter(repo: SplitCraftRepository): Router {
+function getActorClientId(req: Request): string | undefined {
+  const val = req.header('x-client-id')?.trim();
+  return val || undefined;
+}
+
+export function createApiRouter(
+  repo: SplitCraftRepository,
+  hub: GroupEventHub = new GroupEventHub(),
+): Router {
   const router = Router();
 
   router.get('/health', async (_req, res) => {
@@ -121,6 +130,7 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Grupo no encontrado' });
         return;
       }
+      hub.publish(req.params.id, { type: 'group_updated', actorClientId: getActorClientId(req) });
       res.json({ group });
     } catch (err) {
       next(err);
@@ -134,7 +144,24 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Grupo no encontrado' });
         return;
       }
+      hub.publish(req.params.id, { type: 'group_deleted', actorClientId: getActorClientId(req) });
       res.json({ deleted: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Server-Sent Events (SSE) for real-time group updates
+  router.get('/groups/:id/events', async (req, res, next) => {
+    try {
+      const exists = repo.groupExists
+        ? await repo.groupExists(req.params.id)
+        : Boolean(await repo.getGroupDetailById(req.params.id));
+      if (!exists) {
+        res.status(404).json({ error: 'Grupo no encontrado' });
+        return;
+      }
+      hub.subscribe(req.params.id, res);
     } catch (err) {
       next(err);
     }
@@ -154,6 +181,21 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
     }
   });
 
+  router.get('/share/:shareToken/events', async (req, res, next) => {
+    try {
+      const groupId = repo.getGroupIdByShareToken
+        ? await repo.getGroupIdByShareToken(req.params.shareToken)
+        : (await repo.getGroupDetailByShareToken(req.params.shareToken))?.group.id ?? null;
+      if (!groupId) {
+        res.status(404).json({ error: 'Link compartido no válido o grupo eliminado' });
+        return;
+      }
+      hub.subscribe(groupId, res);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post('/groups/:id/participants', async (req, res, next) => {
     try {
       const parsed = participantSchema.safeParse(req.body);
@@ -166,6 +208,7 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Grupo no encontrado' });
         return;
       }
+      hub.publish(req.params.id, { type: 'participant_created', actorClientId: getActorClientId(req) });
       res.status(201).json({ participant });
     } catch (err) {
       next(err);
@@ -184,6 +227,10 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Participante no encontrado' });
         return;
       }
+      const groupId = await repo.getEntityGroupId?.('participant', req.params.id);
+      if (groupId) {
+        hub.publish(groupId, { type: 'participant_updated', actorClientId: getActorClientId(req) });
+      }
       res.json({ participant });
     } catch (err) {
       next(err);
@@ -192,10 +239,14 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
 
   router.delete('/participants/:id', async (req, res, next) => {
     try {
+      const groupId = await repo.getEntityGroupId?.('participant', req.params.id);
       const deleted = await repo.deleteParticipant(req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Participante no encontrado' });
         return;
+      }
+      if (groupId) {
+        hub.publish(groupId, { type: 'participant_deleted', actorClientId: getActorClientId(req) });
       }
       res.json({ deleted: true });
     } catch (err) {
@@ -215,6 +266,7 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Grupo no encontrado' });
         return;
       }
+      hub.publish(req.params.id, { type: 'expense_created', actorClientId: getActorClientId(req) });
       res.status(201).json({ expense });
     } catch (err) {
       next(err);
@@ -233,6 +285,10 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Gasto no encontrado' });
         return;
       }
+      const groupId = await repo.getEntityGroupId?.('expense', req.params.id);
+      if (groupId) {
+        hub.publish(groupId, { type: 'expense_updated', actorClientId: getActorClientId(req) });
+      }
       res.json({ expense });
     } catch (err) {
       next(err);
@@ -241,10 +297,14 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
 
   router.delete('/expenses/:id', async (req, res, next) => {
     try {
+      const groupId = await repo.getEntityGroupId?.('expense', req.params.id);
       const deleted = await repo.deleteExpense(req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Gasto no encontrado' });
         return;
+      }
+      if (groupId) {
+        hub.publish(groupId, { type: 'expense_deleted', actorClientId: getActorClientId(req) });
       }
       res.json({ deleted: true });
     } catch (err) {
@@ -268,6 +328,7 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
         res.status(404).json({ error: 'Grupo no encontrado' });
         return;
       }
+      hub.publish(req.params.id, { type: 'payment_created', actorClientId: getActorClientId(req) });
       res.status(201).json({ payment });
     } catch (err) {
       next(err);
@@ -276,10 +337,14 @@ export function createApiRouter(repo: SplitCraftRepository): Router {
 
   router.delete('/payments/:id', async (req, res, next) => {
     try {
+      const groupId = await repo.getEntityGroupId?.('payment', req.params.id);
       const deleted = await repo.deletePayment(req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Pago no encontrado' });
         return;
+      }
+      if (groupId) {
+        hub.publish(groupId, { type: 'payment_deleted', actorClientId: getActorClientId(req) });
       }
       res.json({ deleted: true });
     } catch (err) {

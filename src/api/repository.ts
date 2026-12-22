@@ -72,6 +72,9 @@ export interface SplitCraftRepository {
   deleteGroup(id: string): Promise<boolean>;
   getGroupDetailById(id: string): Promise<GroupDetail | null>;
   getGroupDetailByShareToken(shareToken: string): Promise<GroupDetail | null>;
+  groupExists?(id: string): Promise<boolean>;
+  getGroupIdByShareToken?(shareToken: string): Promise<string | null>;
+  getEntityGroupId?(kind: 'expense' | 'participant' | 'payment', id: string): Promise<string | null>;
   addParticipant(
     groupId: string,
     input: { name: string; active?: boolean; defaultWeight?: number; notes?: string },
@@ -273,6 +276,33 @@ export class PostgresRepository implements SplitCraftRepository {
     const res = await getPool().query('SELECT * FROM groups WHERE share_token = $1', [shareToken]);
     if (!res.rows[0]) return null;
     return this.hydrateGroupDetail(mapGroupRow(res.rows[0]));
+  }
+
+  async groupExists(id: string): Promise<boolean> {
+    const res = await getPool().query('SELECT 1 FROM groups WHERE id = $1', [id]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async getGroupIdByShareToken(shareToken: string): Promise<string | null> {
+    const res = await getPool().query('SELECT id FROM groups WHERE share_token = $1', [shareToken]);
+    return res.rows[0]?.id ? String(res.rows[0].id) : null;
+  }
+
+  async getEntityGroupId(kind: 'expense' | 'participant' | 'payment', id: string): Promise<string | null> {
+    let sql: string;
+    switch (kind) {
+      case 'expense':
+        sql = 'SELECT group_id FROM expenses WHERE id = $1';
+        break;
+      case 'participant':
+        sql = 'SELECT group_id FROM participants WHERE id = $1';
+        break;
+      case 'payment':
+        sql = 'SELECT group_id FROM payments WHERE id = $1';
+        break;
+    }
+    const res = await getPool().query(sql, [id]);
+    return res.rows[0]?.group_id ? String(res.rows[0].group_id) : null;
   }
 
   async addParticipant(

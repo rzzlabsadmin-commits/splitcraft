@@ -3,14 +3,18 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { GroupEventHub } from './events.js';
 import { PostgresRepository, type SplitCraftRepository } from './repository.js';
 import { createApiRouter } from './routes.js';
 
-export function createApp(repo: SplitCraftRepository = new PostgresRepository()) {
+export function createApp(
+  repo: SplitCraftRepository = new PostgresRepository(),
+  hub: GroupEventHub = new GroupEventHub(),
+) {
   const app = express();
   app.use(cors());
   app.use(express.json({ limit: '10mb' }));
-  app.use('/api', createApiRouter(repo));
+  app.use('/api', createApiRouter(repo, hub));
 
   const webDist = path.resolve(process.cwd(), 'dist', 'web');
   if (fs.existsSync(webDist)) {

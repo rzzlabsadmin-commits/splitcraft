@@ -1,11 +1,13 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { GroupEventHub } from '../src/api/events.js';
 import type { SplitCraftRepository } from '../src/api/repository.js';
 import { createApp } from '../src/api/server.js';
 
 describe('SplitCraft Express API', () => {
   let server: http.Server;
   let baseUrl: string;
+  const hub = new GroupEventHub();
 
   const mockRepo: SplitCraftRepository = {
     healthCheck: vi.fn().mockResolvedValue(true),
@@ -24,6 +26,9 @@ describe('SplitCraft Express API', () => {
     updateGroup: vi.fn().mockResolvedValue(null),
     deleteGroup: vi.fn().mockResolvedValue(true),
     getGroupDetailById: vi.fn().mockResolvedValue(null),
+    groupExists: vi.fn().mockImplementation(async (id: string) => id === 'g-1'),
+    getGroupIdByShareToken: vi.fn().mockImplementation(async (tok: string) => (tok === 'tok-abc123' ? 'g-1' : null)),
+    getEntityGroupId: vi.fn().mockResolvedValue('g-1'),
     getGroupDetailByShareToken: vi.fn().mockResolvedValue({
       group: {
         id: 'g-1',
@@ -44,7 +49,16 @@ describe('SplitCraft Express API', () => {
     addParticipant: vi.fn().mockResolvedValue(null),
     updateParticipant: vi.fn().mockResolvedValue(null),
     deleteParticipant: vi.fn().mockResolvedValue(true),
-    createExpense: vi.fn().mockResolvedValue(null),
+    createExpense: vi.fn().mockResolvedValue({
+      id: 'e-new',
+      description: 'Hielo',
+      amount: 5000,
+      currencyCode: 'ARS',
+      date: '2026-12-20',
+      paidByParticipantId: 'p1',
+      splitMode: 'equal_all',
+      participantIds: [],
+    }),
     updateExpense: vi.fn().mockResolvedValue({
       id: 'e-1',
       description: 'Asado editado',
@@ -61,7 +75,7 @@ describe('SplitCraft Express API', () => {
   };
 
   beforeAll(async () => {
-    const app = createApp(mockRepo);
+    const app = createApp(mockRepo, hub);
     server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address();
@@ -70,6 +84,7 @@ describe('SplitCraft Express API', () => {
   });
 
   afterAll(async () => {
+    hub.closeAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -170,5 +185,69 @@ describe('SplitCraft Express API', () => {
     } finally {
       if (prev) process.env.GEMINI_API_KEY = prev;
     }
+  });
+
+  it('GET /api/share/:shareToken/events streams connected and group_changed events on mutations', async () => {
+    const controller = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/share/tok-abc123/events`, {
+      signal: controller.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const readUntil = async (needle: string): Promise<string> => {
+      while (!buffer.includes(needle)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+      }
+      return buffer;
+    };
+
+    try {
+      await readUntil('event: connected');
+      expect(buffer).toContain('"groupId":"g-1"');
+
+      const createRes = await fetch(`${baseUrl}/api/groups/g-1/expenses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': 'tab-test-1',
+        },
+        body: JSON.stringify({
+          description: 'Hielo',
+          amount: 5000,
+          currencyCode: 'ARS',
+          splitMode: 'equal_all',
+          paidByParticipantId: 'p1',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      await readUntil('"type":"expense_created"');
+      expect(buffer).toContain('event: group_changed');
+      expect(buffer).toContain('"actorClientId":"tab-test-1"');
+
+      const delRes = await fetch(`${baseUrl}/api/expenses/e-1`, {
+        method: 'DELETE',
+        headers: { 'X-Client-Id': 'tab-test-2' },
+      });
+      expect(delRes.status).toBe(200);
+
+      await readUntil('"type":"expense_deleted"');
+      expect(buffer).toContain('"actorClientId":"tab-test-2"');
+    } finally {
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    }
+  });
+
+  it('GET /api/share/:shareToken/events returns 404 for invalid token', async () => {
+    const res = await fetch(`${baseUrl}/api/share/invalid-token/events`);
+    expect(res.status).toBe(404);
   });
 });

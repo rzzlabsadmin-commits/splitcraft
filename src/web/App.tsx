@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { consolidateSummariesToCurrency } from '../shared/calculator.js';
 import type { DraftExpense } from '../shared/types.js';
 import {
   api,
+  CLIENT_ID,
   exportGroupToCsv,
   formatMoney,
   formatWhatsAppSummary,
@@ -51,30 +52,38 @@ export function SplitCraftApp() {
   const [newGroupName, setNewGroupName] = useState('');
   const [newParticipantName, setNewParticipantName] = useState('');
   const [whiteboardDraft, setWhiteboardDraft] = useState('');
+  const whiteboardDirtyRef = useRef(false);
+  const [liveStatus, setLiveStatus] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 2600);
-  };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  const loadDetail = useCallback(async (groupId?: string | null) => {
-    setError(null);
-    try {
-      const data = shareToken
-        ? await api.getSharedGroup(shareToken)
-        : groupId
-          ? await api.getGroupDetail(groupId)
-          : null;
-      setDetail(data);
-      if (data) setWhiteboardDraft(data.group.whiteboard || '');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [shareToken]);
+  const loadDetail = useCallback(
+    async (groupId?: string | null, options?: { preserveWhiteboard?: boolean }) => {
+      setError(null);
+      try {
+        const data = shareToken
+          ? await api.getSharedGroup(shareToken)
+          : groupId
+            ? await api.getGroupDetail(groupId)
+            : null;
+        setDetail(data);
+        if (data && (!options?.preserveWhiteboard || !whiteboardDirtyRef.current)) {
+          setWhiteboardDraft(data.group.whiteboard || '');
+          whiteboardDirtyRef.current = false;
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [shareToken],
+  );
 
   const loadGroups = useCallback(async (selectId?: string) => {
     if (shareToken) {
@@ -102,6 +111,115 @@ export function SplitCraftApp() {
       })
       .catch(() => {});
   }, [shareToken]);
+
+  // Live sync via Server-Sent Events (SSE)
+  useEffect(() => {
+    if (!shareToken && !selectedGroupId) return;
+
+    const streamUrl = shareToken
+      ? `/api/share/${encodeURIComponent(shareToken)}/events`
+      : `/api/groups/${encodeURIComponent(selectedGroupId!)}/events`;
+
+    setLiveStatus('connecting');
+    const es = new EventSource(streamUrl);
+    let wasDisconnected = false;
+    let refreshTimer: number | null = null;
+
+    const liveToastLabel = (type?: string): string => {
+      switch (type) {
+        case 'expense_created':
+          return 'Actualizado en vivo: nuevo gasto';
+        case 'expense_updated':
+          return 'Actualizado en vivo: gasto editado';
+        case 'expense_deleted':
+          return 'Actualizado en vivo: gasto eliminado';
+        case 'payment_created':
+          return 'Actualizado en vivo: pago registrado';
+        case 'payment_deleted':
+          return 'Actualizado en vivo: pago eliminado';
+        case 'participant_created':
+        case 'participant_updated':
+        case 'participant_deleted':
+          return 'Actualizado en vivo: participantes';
+        case 'group_updated':
+          return 'Actualizado en vivo: grupo / pizarra';
+        default:
+          return 'Actualizado en vivo';
+      }
+    };
+
+    const handleConnected = () => {
+      setLiveStatus('live');
+      if (wasDisconnected) {
+        wasDisconnected = false;
+        void loadDetail(selectedGroupId, { preserveWhiteboard: true });
+      }
+    };
+
+    es.addEventListener('connected', handleConnected);
+    es.onopen = handleConnected;
+
+    es.addEventListener('group_changed', (evt) => {
+      try {
+        const payload = JSON.parse((evt as MessageEvent).data) as {
+          type?: string;
+          actorClientId?: string;
+        };
+        if (payload.actorClientId && payload.actorClientId === CLIENT_ID) {
+          return;
+        }
+        if (payload.type === 'group_deleted') {
+          setDetail(null);
+          setError('Este grupo fue eliminado por otro participante.');
+          showToast('Este grupo fue eliminado');
+          return;
+        }
+        if (refreshTimer !== null) {
+          window.clearTimeout(refreshTimer);
+        }
+        refreshTimer = window.setTimeout(() => {
+          refreshTimer = null;
+          void loadDetail(selectedGroupId, { preserveWhiteboard: true });
+          showToast(liveToastLabel(payload.type));
+        }, 150);
+      } catch {
+        void loadDetail(selectedGroupId, { preserveWhiteboard: true });
+      }
+    });
+
+    es.onerror = () => {
+      wasDisconnected = true;
+      setLiveStatus('reconnecting');
+    };
+
+    return () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      es.close();
+    };
+  }, [shareToken, selectedGroupId, loadDetail, showToast]);
+
+  // Silent catch-up when returning to the tab or regaining connectivity
+  useEffect(() => {
+    if (!shareToken && !selectedGroupId) return;
+
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadDetail(selectedGroupId, { preserveWhiteboard: true });
+      }
+    };
+    const refreshOnOnline = () => {
+      void loadDetail(selectedGroupId, { preserveWhiteboard: true });
+    };
+
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('online', refreshOnOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('online', refreshOnOnline);
+    };
+  }, [shareToken, selectedGroupId, loadDetail]);
 
   const displayedSummaries = useMemo(() => {
     if (!detail) return [];
@@ -241,6 +359,7 @@ export function SplitCraftApp() {
                     key={g.id}
                     className={`group-item ${g.id === selectedGroupId ? 'active' : ''}`}
                     onClick={() => {
+                      whiteboardDirtyRef.current = false;
                       setSelectedGroupId(g.id);
                       void loadDetail(g.id);
                     }}
@@ -274,7 +393,19 @@ export function SplitCraftApp() {
             <>
               <div className="panel-header">
                 <div>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>{detail.group.name}</h2>
+                  <div className="row" style={{ gap: 8 }}>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>{detail.group.name}</h2>
+                    <span className="live-badge" title="Sincronización automática en tiempo real">
+                      <span
+                        className={`live-dot ${liveStatus === 'reconnecting' ? 'reconnecting' : liveStatus === 'connecting' ? 'connecting' : ''}`}
+                      />
+                      {liveStatus === 'live'
+                        ? 'En vivo'
+                        : liveStatus === 'reconnecting'
+                          ? 'Reconectando...'
+                          : 'Conectando...'}
+                    </span>
+                  </div>
                   <div className="muted">
                     {detail.participants.filter((p) => p.active).length} participantes activos ·{' '}
                     {detail.expenses.length} gastos
@@ -592,13 +723,18 @@ export function SplitCraftApp() {
                   <textarea
                     rows={8}
                     value={whiteboardDraft}
-                    onChange={(e) => setWhiteboardDraft(e.target.value)}
+                    onChange={(e) => {
+                      whiteboardDirtyRef.current = true;
+                      setWhiteboardDraft(e.target.value);
+                    }}
                     placeholder="Alias, CBU, reglas del viaje..."
                   />
                   <button
                     className="btn primary"
                     onClick={async () => {
                       await api.updateGroup(detail.group.id, { whiteboard: whiteboardDraft });
+                      whiteboardDirtyRef.current = false;
+                      await loadDetail(detail.group.id);
                       showToast('Pizarra guardada');
                     }}
                   >

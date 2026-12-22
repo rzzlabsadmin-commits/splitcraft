@@ -50,9 +50,18 @@ export interface WhatsAppParseResponse {
   expenseMessages: Array<{ index: number; timestamp: string; author: string; text: string }>;
 }
 
+export const CLIENT_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Client-Id': CLIENT_ID,
+      ...(init?.headers ?? {}),
+    },
     ...init,
   });
   const data = await res.json().catch(() => ({}));
